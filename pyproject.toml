@@ -26,7 +26,9 @@ classifiers = [
     "Topic :: Office/Business :: Financial",
 ]
 dependencies = [
-    "mcp[cli]>=1.0.0",
+    "mcp>=2.0.0,<3.0.0",
+    "uvicorn>=0.30.0",
+    "starlette>=0.37.0",
     "curl_cffi>=0.7.0",
     "pyjwt>=2.8.0",
 ]

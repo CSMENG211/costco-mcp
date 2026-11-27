@@ -1,6 +1,7 @@
 """SQLite cache for Costco product names and departments."""
 
 import logging
+import os
 import sqlite3
 from pathlib import Path
 from typing import NamedTuple
@@ -9,6 +10,8 @@ logger = logging.getLogger(__name__)
 
 CACHE_DIR = Path.home() / ".costco-mcp"
 CACHE_DB = CACHE_DIR / "products.db"
+PRIVATE_DIR_MODE = 0o700
+PRIVATE_FILE_MODE = 0o600
 
 
 class ProductInfo(NamedTuple):
@@ -18,7 +21,9 @@ class ProductInfo(NamedTuple):
 
 def _get_conn() -> sqlite3.Connection:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(CACHE_DIR, PRIVATE_DIR_MODE)
     conn = sqlite3.connect(str(CACHE_DB))
+    os.chmod(CACHE_DB, PRIVATE_FILE_MODE)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS products (
             item_number TEXT PRIMARY KEY,

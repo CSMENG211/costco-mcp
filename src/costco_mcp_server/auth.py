@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import time
 from pathlib import Path
 
@@ -31,6 +32,8 @@ CONFIG_FILE = BASE_DIR / "config.json"
 
 # Legacy auth file (single-account)
 LEGACY_AUTH_FILE = BASE_DIR / "auth.json"
+PRIVATE_DIR_MODE = 0o700
+PRIVATE_FILE_MODE = 0o600
 
 _BROWSER_HEADERS = {
     "Content-Type": "application/x-www-form-urlencoded",
@@ -45,6 +48,23 @@ _BROWSER_HEADERS = {
 }
 
 
+def _ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, PRIVATE_DIR_MODE)
+
+
+def _write_private_json(path: Path, data: dict) -> None:
+    _ensure_private_dir(BASE_DIR)
+    if path.parent != BASE_DIR:
+        if path.parent.parent == ACCOUNTS_DIR:
+            _ensure_private_dir(ACCOUNTS_DIR)
+        _ensure_private_dir(path.parent)
+    fd = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, PRIVATE_FILE_MODE)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(data, indent=2))
+    os.chmod(path, PRIVATE_FILE_MODE)
+
+
 def _load_config() -> dict:
     if CONFIG_FILE.exists():
         try:
@@ -55,8 +75,7 @@ def _load_config() -> dict:
 
 
 def _save_config(config: dict) -> None:
-    BASE_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(json.dumps(config, indent=2))
+    _write_private_json(CONFIG_FILE, config)
 
 
 def _account_auth_file(account: str) -> Path:
@@ -74,9 +93,7 @@ def _load_account_auth(account: str) -> dict | None:
 
 
 def _save_account_auth(account: str, data: dict) -> None:
-    path = _account_auth_file(account)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2))
+    _write_private_json(_account_auth_file(account), data)
 
 
 def _is_token_expired(id_token: str, buffer_seconds: int = 120) -> bool:
@@ -167,6 +184,7 @@ class CostcoAuth:
             self._account = account
         self._id_token: str | None = None
         self._refresh_token: str | None = None
+        self._auth_mtime: int | None = None
         self._load_from_disk()
 
     @property
@@ -174,17 +192,35 @@ class CostcoAuth:
         return self._account
 
     def _load_from_disk(self) -> None:
+        path = _account_auth_file(self._account)
+        if not path.exists():
+            self._id_token = None
+            self._refresh_token = None
+            self._auth_mtime = None
+            return
+        self._auth_mtime = path.stat().st_mtime_ns
         auth = _load_account_auth(self._account)
         if auth:
             self._id_token = auth.get("id_token")
             self._refresh_token = auth.get("refresh_token")
             logger.info("Loaded auth for account '%s'", self._account)
+            return
+        self._id_token = None
+        self._refresh_token = None
+
+    def _reload_if_changed(self) -> None:
+        path = _account_auth_file(self._account)
+        current_mtime = path.stat().st_mtime_ns if path.exists() else None
+        if current_mtime != self._auth_mtime:
+            self._load_from_disk()
 
     @property
     def is_authenticated(self) -> bool:
+        self._reload_if_changed()
         return self._refresh_token is not None
 
     def get_bearer_token(self) -> str:
+        self._reload_if_changed()
         if not self._refresh_token:
             raise RuntimeError(
                 f"Account '{self._account}' not authenticated. "
@@ -205,6 +241,7 @@ class CostcoAuth:
             "id_token": self._id_token,
             "refresh_token": self._refresh_token,
         })
+        self._auth_mtime = _account_auth_file(self._account).stat().st_mtime_ns
         logger.info("Tokens refreshed for '%s'", self._account)
         return self._id_token
 
@@ -212,6 +249,7 @@ class CostcoAuth:
         self._refresh_token = refresh_token
         self._id_token = None
         _save_account_auth(self._account, {"refresh_token": refresh_token})
+        self._auth_mtime = _account_auth_file(self._account).stat().st_mtime_ns
 
         # Register account in config
         config = _load_config()

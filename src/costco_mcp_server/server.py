@@ -1,11 +1,12 @@
 """Costco MCP Server - warehouse receipts and online orders, multi-account."""
 
+import argparse
 import json
 import logging
 import sys
 from datetime import datetime, timedelta
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from costco_mcp_server.auth import CostcoAuth, list_accounts, get_default_account
 from costco_mcp_server.api import CostcoAPI
@@ -14,7 +15,7 @@ from costco_mcp_server.api import CostcoAPI
 logging.basicConfig(level=logging.INFO, stream=sys.stderr)
 logger = logging.getLogger(__name__)
 
-mcp = FastMCP("Costco MCP Server")
+mcp = MCPServer("Costco MCP Server")
 
 # Cache of API instances per account
 _apis: dict[str, CostcoAPI] = {}
@@ -100,7 +101,7 @@ def list_warehouse_receipts(
 
 
 @mcp.tool()
-def get_receipt_detail(barcode: str, account: str = "") -> str:
+def get_receipt_detail(barcode: str, document_type: str = "warehouse", account: str = "") -> str:
     """Get full itemized receipt detail for a warehouse purchase.
 
     Returns all line items with descriptions, prices, quantities, tax flags,
@@ -108,9 +109,10 @@ def get_receipt_detail(barcode: str, account: str = "") -> str:
 
     Args:
         barcode: Transaction barcode from list_warehouse_receipts
+        document_type: Document type ("warehouse", "gas", "carwash"). Defaults to "warehouse".
         account: Account name (optional, uses default).
     """
-    result = _get_api(account).get_receipt_detail(barcode)
+    result = _get_api(account).get_receipt_detail(barcode, document_type)
     return json.dumps(result, indent=2)
 
 
@@ -176,14 +178,14 @@ def get_all_receipt_details(
         barcode = receipt.get("transactionBarcode")
         if not barcode:
             continue
-        detail = api.get_receipt_detail(barcode)
+        doc_type = receipt.get("documentType") or "warehouse"
+        detail = api.get_receipt_detail(barcode, doc_type)
         detail_receipts = (
             detail.get("data", {})
             .get("receiptsWithCounts", {})
             .get("receipts", [])
         )
-        if detail_receipts:
-            details.append(detail_receipts[0])
+        details.append(detail_receipts[0] if detail_receipts else receipt)
 
     return json.dumps({"count": len(details), "receipts": details}, indent=2)
 
@@ -205,7 +207,29 @@ def lookup_products(item_numbers: str, warehouse_number: str = "847", account: s
 
 
 def main():
-    if "--setup" in sys.argv:
+    parser = argparse.ArgumentParser(description="Costco MCP Server")
+    parser.add_argument("--setup", action="store_true", help="Show multi-account setup instructions")
+    parser.add_argument(
+        "--save-token",
+        nargs=2,
+        metavar=("ACCOUNT_NAME", "REFRESH_TOKEN"),
+        help="Save a Costco refresh token for an account",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "streamable-http"),
+        default="stdio",
+        help="MCP transport mode",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host")
+    parser.add_argument("--port", type=int, default=18065, help="HTTP bind port")
+    parser.add_argument("--path", default="/mcp", help="Streamable HTTP endpoint path")
+    parser.add_argument("--log-level", default="INFO", help="Logging level")
+    parsed = parser.parse_args()
+
+    logging.getLogger().setLevel(parsed.log_level.upper())
+
+    if parsed.setup:
         print("Costco MCP Server - Multi-Account Setup")
         print(f"Accounts: {list_accounts() or '(none)'}")
         print(f"Default: {get_default_account() or '(none)'}")
@@ -219,20 +243,25 @@ def main():
         print("  3. Find the key containing 'refreshtoken', copy the 'secret' value")
         return
 
-    if "--save-token" in sys.argv:
-        idx = sys.argv.index("--save-token")
-        if idx + 2 >= len(sys.argv):
-            print("Usage: costco-mcp-server --save-token <ACCOUNT_NAME> <REFRESH_TOKEN>", file=sys.stderr)
-            sys.exit(1)
-        name = sys.argv[idx + 1]
-        token = sys.argv[idx + 2]
+    if parsed.save_token:
+        name, token = parsed.save_token
         auth = CostcoAuth(name)
         auth.save_refresh_token(token)
         print(f"Token saved for account '{name}'")
         print(f"Accounts: {list_accounts()}")
         return
 
-    mcp.run(transport="stdio")
+    if parsed.transport == "streamable-http":
+        mcp.run(
+            "streamable-http",
+            host=parsed.host,
+            port=parsed.port,
+            streamable_http_path=parsed.path,
+            json_response=True,
+        )
+        return
+
+    mcp.run("stdio")
 
 
 if __name__ == "__main__":

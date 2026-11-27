@@ -250,17 +250,18 @@ class CostcoAPI:
             "documentSubType": document_sub_type,
         })
 
-    def get_receipt_detail(self, barcode: str) -> dict:
+    def get_receipt_detail(self, barcode: str, document_type: str = "warehouse") -> dict:
         """Get full itemized receipt by transaction barcode.
 
         Also caches department numbers for each item in the local product DB.
 
         Args:
             barcode: Transaction barcode from list_receipts (e.g. "21126700703332602262040")
+            document_type: Document type filter ("warehouse", "gas", "carwash")
         """
         result = self._post(QUERY_RECEIPT_DETAIL, {
             "barcode": barcode,
-            "documentType": "warehouse",
+            "documentType": document_type or "warehouse",
         })
 
         # Cache department numbers from receipt items

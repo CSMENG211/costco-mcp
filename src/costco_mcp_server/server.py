@@ -7,8 +7,9 @@ import sys
 from datetime import datetime, timedelta
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
-from costco_mcp_server.auth import CostcoAuth, list_accounts, get_default_account
+from costco_mcp_server.auth import CostcoAuth, get_default_account, list_accounts, resolve_account_name
 from costco_mcp_server.api import CostcoAPI
 
 # Must log to stderr to avoid corrupting MCP stdio transport
@@ -23,9 +24,9 @@ _apis: dict[str, CostcoAPI] = {}
 
 def _get_api(account: str = "") -> CostcoAPI:
     """Get or create a CostcoAPI instance for the given account."""
-    key = account or get_default_account() or "default"
+    key = resolve_account_name(account)
     if key not in _apis:
-        _apis[key] = CostcoAPI(CostcoAuth(key if account else None))
+        _apis[key] = CostcoAPI(CostcoAuth(key))
     return _apis[key]
 
 
@@ -56,23 +57,27 @@ def check_auth_status(account: str = "") -> str:
 
 
 @mcp.tool()
-def save_refresh_token(refresh_token: str, account: str = "") -> str:
+def save_refresh_token(refresh_token: str, account: str = "", validate: bool = False) -> str:
     """Save a refresh token obtained from a browser login session.
 
     Use this to add a new account or update an existing one.
-    The refresh token is valid for 90 days.
 
     Args:
         refresh_token: The OAuth2 refresh token from Costco's Azure AD B2C
         account: Account name (e.g. "personal", "spouse"). Creates the account if new.
                  If empty, uses default account.
+        validate: Verify the token with Costco before replacing stored credentials.
     """
-    name = account or get_default_account() or "default"
-    auth = CostcoAuth(name)
-    auth.save_refresh_token(refresh_token)
+    try:
+        auth = CostcoAuth(account)
+        auth.save_refresh_token(refresh_token, validate)
+    except ToolError:
+        raise
+    except Exception:
+        raise ToolError("Costco could not verify or save the sign-in.") from None
     # Clear cached API so it picks up new token
-    _apis.pop(name, None)
-    return f"Refresh token saved for account '{name}'. Accounts: {list_accounts()}"
+    _apis.pop(auth.account, None)
+    return f"Refresh token saved for account '{auth.account}'. Accounts: {list_accounts()}"
 
 
 @mcp.tool()
@@ -247,7 +252,7 @@ def main():
         name, token = parsed.save_token
         auth = CostcoAuth(name)
         auth.save_refresh_token(token)
-        print(f"Token saved for account '{name}'")
+        print(f"Token saved for account '{auth.account}'")
         print(f"Accounts: {list_accounts()}")
         return
 

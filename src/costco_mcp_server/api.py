@@ -5,8 +5,9 @@ import uuid
 from typing import Any
 
 from curl_cffi import requests as curl_requests
+from mcp.server.mcpserver.exceptions import ToolError
 
-from costco_mcp_server.auth import CostcoAuth, WCS_CLIENT_ID
+from costco_mcp_server.auth import AUTH_REQUIRED_MESSAGE, CostcoAuth, WCS_CLIENT_ID
 from costco_mcp_server.product_cache import get_cached_names, store_names
 
 # Must match the TLS fingerprint used in auth.py — Akamai Bot Manager
@@ -17,6 +18,11 @@ logger = logging.getLogger(__name__)
 
 GRAPHQL_ENDPOINT = "https://ecom-api.costco.com/ebusiness/order/v1/orders/graphql"
 PRODUCT_GRAPHQL_ENDPOINT = "https://ecom-api.costco.com/ebusiness/product/v1/products/graphql"
+RECEIPT_DETAIL_TYPES = {
+    "warehousereceiptdetail": "warehouse",
+    "fuelreceipts": "fuel",
+    "gas": "fuel",
+}
 
 # GraphQL query: list warehouse receipts for a date range
 QUERY_LIST_RECEIPTS = """
@@ -223,10 +229,12 @@ class CostcoAPI:
                 logger.info("Got 401, forcing token refresh...")
                 self._auth._id_token = None  # force refresh
                 continue
+            if resp.status_code == 401:
+                raise ToolError(AUTH_REQUIRED_MESSAGE)
             resp.raise_for_status()
             return resp.json()
 
-        raise RuntimeError("Authentication failed after retry")
+        raise ToolError(AUTH_REQUIRED_MESSAGE)
 
     def list_receipts(
         self,
@@ -257,11 +265,12 @@ class CostcoAPI:
 
         Args:
             barcode: Transaction barcode from list_receipts (e.g. "21126700703332602262040")
-            document_type: Document type filter ("warehouse", "gas", "carwash")
+            document_type: Document type filter or label returned by list_receipts.
         """
+        receipt_type = (document_type or "warehouse").strip().lower()
         result = self._post(QUERY_RECEIPT_DETAIL, {
             "barcode": barcode,
-            "documentType": document_type or "warehouse",
+            "documentType": RECEIPT_DETAIL_TYPES.get(receipt_type, receipt_type),
         })
 
         # Cache department numbers from receipt items
@@ -352,6 +361,8 @@ class CostcoAPI:
                 if resp.status_code == 401 and attempt == 0:
                     self._auth._id_token = None
                     continue
+                if resp.status_code == 401:
+                    raise ToolError(AUTH_REQUIRED_MESSAGE)
                 resp.raise_for_status()
                 data = resp.json()
                 for item in data.get("data", {}).get("products", {}).get("catalogData", []):

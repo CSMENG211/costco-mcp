@@ -3,11 +3,14 @@
 import json
 import logging
 import os
+import re
+import tempfile
 import time
 from pathlib import Path
 
 import jwt
 from curl_cffi import requests as curl_requests
+from mcp.server.mcpserver.exceptions import ToolError
 
 # Chrome TLS impersonation is required because Costco's Akamai Bot Manager
 # drops connections with non-browser JA3/JA4 fingerprints. Python's stdlib
@@ -19,7 +22,11 @@ logger = logging.getLogger(__name__)
 # Azure AD B2C static configuration for Costco
 TENANT_ID = "e0714dd4-784d-46d6-a278-3e29553483eb"
 POLICY_NAME = "b2c_1a_sso_wcs_signup_signin_201"
-TOKEN_ENDPOINT = f"https://signin.costco.com/{TENANT_ID}/{POLICY_NAME}/oauth2/v2.0/token"
+TOKEN_ROOT = f"https://signin.costco.com/{TENANT_ID}"
+EXPECTED_POLICY_RE = re.compile(
+    r"\bExpected Value\s*:\s*(b2c_1a_sso_wcs_signup_signin_[0-9]{3})\b",
+    re.IGNORECASE,
+)
 
 # Client IDs
 MSAL_CLIENT_ID = "a3a5186b-7c89-4b4c-93a8-dd604e930757"  # SPA / my-account app
@@ -34,6 +41,8 @@ CONFIG_FILE = BASE_DIR / "config.json"
 LEGACY_AUTH_FILE = BASE_DIR / "auth.json"
 PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
+AUTH_REQUIRED_MESSAGE = "Costco sign-in required."
+WRONG_ACCOUNT_MESSAGE = "This refresh token belongs to a different Costco account."
 
 _BROWSER_HEADERS = {
     "Content-Type": "application/x-www-form-urlencoded",
@@ -59,10 +68,15 @@ def _write_private_json(path: Path, data: dict) -> None:
         if path.parent.parent == ACCOUNTS_DIR:
             _ensure_private_dir(ACCOUNTS_DIR)
         _ensure_private_dir(path.parent)
-    fd = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, PRIVATE_FILE_MODE)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(json.dumps(data, indent=2))
-    os.chmod(path, PRIVATE_FILE_MODE)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+        temporary_path = Path(handle.name)
+        try:
+            json.dump(data, handle, indent=2)
+            handle.flush()
+            os.chmod(temporary_path, PRIVATE_FILE_MODE)
+            temporary_path.replace(path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
 
 
 def _load_config() -> dict:
@@ -105,6 +119,19 @@ def _is_token_expired(id_token: str, buffer_seconds: int = 120) -> bool:
         return True
 
 
+def _expected_policy(response: curl_requests.Response) -> str | None:
+    if response.status_code != 400:
+        return None
+    try:
+        description = response.json()["error_description"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not isinstance(description, str) or not description.startswith("AADB2C90088:"):
+        return None
+    match = EXPECTED_POLICY_RE.search(description)
+    return match.group(1).lower() if match else None
+
+
 def _refresh_tokens(refresh_token: str) -> dict:
     data = {
         "client_id": MSAL_CLIENT_ID,
@@ -112,15 +139,31 @@ def _refresh_tokens(refresh_token: str) -> dict:
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
     }
-    resp = curl_requests.post(
-        TOKEN_ENDPOINT,
-        data=data,
-        headers=_BROWSER_HEADERS,
-        impersonate=_IMPERSONATE,
-        timeout=30,
-    )
-    resp.raise_for_status()
-    return resp.json()
+
+    def post(policy: str) -> curl_requests.Response:
+        return curl_requests.post(
+            f"{TOKEN_ROOT}/{policy}/oauth2/v2.0/token",
+            data=data,
+            headers=_BROWSER_HEADERS,
+            impersonate=_IMPERSONATE,
+            timeout=30,
+        )
+
+    response = post(POLICY_NAME)
+    expected = _expected_policy(response)
+    if expected and expected != POLICY_NAME:
+        logger.info("Costco sign-in policy changed to %s", expected)
+        response = post(expected)
+    if response.status_code in (400, 401):
+        try:
+            error = response.json()
+        except ValueError:
+            error = {}
+        if isinstance(error, dict) and error.get("error") in ("invalid_grant", "interaction_required", "login_required"):
+            if not str(error.get("error_description", "")).startswith("AADB2C90088:"):
+                raise ToolError(AUTH_REQUIRED_MESSAGE)
+    response.raise_for_status()
+    return response.json()
 
 
 def _migrate_legacy() -> None:
@@ -170,20 +213,25 @@ def get_default_account() -> str | None:
     return config.get("default")
 
 
+def resolve_account_name(account: str | None) -> str:
+    """Find the stored alias without regard to case, or lowercase a new alias."""
+    _migrate_legacy()
+    config = _load_config()
+    requested = ((account or "").strip() or config.get("default") or "default").strip().casefold()
+    matches = [name for name in config.get("accounts", []) if name.strip().casefold() == requested]
+    if len(matches) > 1:
+        raise ValueError("Multiple stored Costco accounts differ only by capitalization.")
+    return matches[0] if matches else requested
+
+
 class CostcoAuth:
     """Manages Costco authentication tokens for a specific account."""
 
     def __init__(self, account: str | None = None) -> None:
-        _migrate_legacy()
-        if account is None:
-            account = get_default_account()
-        if account is None:
-            # No accounts configured at all
-            self._account = "default"
-        else:
-            self._account = account
+        self._account = resolve_account_name(account)
         self._id_token: str | None = None
         self._refresh_token: str | None = None
+        self._refresh_token_saved_at: float | None = None
         self._auth_mtime: int | None = None
         self._load_from_disk()
 
@@ -193,20 +241,11 @@ class CostcoAuth:
 
     def _load_from_disk(self) -> None:
         path = _account_auth_file(self._account)
-        if not path.exists():
-            self._id_token = None
-            self._refresh_token = None
-            self._auth_mtime = None
-            return
-        self._auth_mtime = path.stat().st_mtime_ns
-        auth = _load_account_auth(self._account)
-        if auth:
-            self._id_token = auth.get("id_token")
-            self._refresh_token = auth.get("refresh_token")
-            logger.info("Loaded auth for account '%s'", self._account)
-            return
-        self._id_token = None
-        self._refresh_token = None
+        self._auth_mtime = path.stat().st_mtime_ns if path.exists() else None
+        auth = _load_account_auth(self._account) or {}
+        self._id_token = auth.get("id_token")
+        self._refresh_token = auth.get("refresh_token")
+        self._refresh_token_saved_at = auth.get("refresh_token_saved_at")
 
     def _reload_if_changed(self) -> None:
         path = _account_auth_file(self._account)
@@ -217,15 +256,12 @@ class CostcoAuth:
     @property
     def is_authenticated(self) -> bool:
         self._reload_if_changed()
-        return self._refresh_token is not None
+        return bool(self._refresh_token)
 
     def get_bearer_token(self) -> str:
         self._reload_if_changed()
         if not self._refresh_token:
-            raise RuntimeError(
-                f"Account '{self._account}' not authenticated. "
-                f"Use save_refresh_token to add credentials."
-            )
+            raise ToolError(AUTH_REQUIRED_MESSAGE)
 
         if self._id_token and not _is_token_expired(self._id_token):
             return self._id_token
@@ -234,22 +270,36 @@ class CostcoAuth:
         result = _refresh_tokens(self._refresh_token)
 
         self._id_token = result["id_token"]
-        if "refresh_token" in result:
-            self._refresh_token = result["refresh_token"]
-
-        _save_account_auth(self._account, {
-            "id_token": self._id_token,
-            "refresh_token": self._refresh_token,
-        })
-        self._auth_mtime = _account_auth_file(self._account).stat().st_mtime_ns
+        replacement = result.get("refresh_token")
+        if replacement and replacement != self._refresh_token:
+            self._refresh_token = replacement
+            self._refresh_token_saved_at = time.time()
+        self._persist_tokens()
         logger.info("Tokens refreshed for '%s'", self._account)
         return self._id_token
 
-    def save_refresh_token(self, refresh_token: str) -> None:
-        self._refresh_token = refresh_token
-        self._id_token = None
-        _save_account_auth(self._account, {"refresh_token": refresh_token})
+    def _persist_tokens(self) -> None:
+        _save_account_auth(self._account, {
+            "id_token": self._id_token,
+            "refresh_token": self._refresh_token,
+            "refresh_token_saved_at": self._refresh_token_saved_at,
+        })
         self._auth_mtime = _account_auth_file(self._account).stat().st_mtime_ns
+
+    def save_refresh_token(self, refresh_token: str, validate: bool = False) -> None:
+        tokens = _refresh_tokens(refresh_token) if validate else {}
+        id_token = tokens["id_token"] if validate else None
+        if validate and self._id_token:
+            current_email = _token_email(self._id_token)
+            new_email = _token_email(id_token)
+            if current_email and new_email and current_email != new_email:
+                raise ToolError(WRONG_ACCOUNT_MESSAGE)
+        replacement = tokens.get("refresh_token") or refresh_token
+        if replacement != self._refresh_token or self._refresh_token_saved_at is None:
+            self._refresh_token_saved_at = time.time()
+        self._refresh_token = replacement
+        self._id_token = id_token
+        self._persist_tokens()
 
         # Register account in config
         config = _load_config()
@@ -267,6 +317,7 @@ class CostcoAuth:
             "account": self._account,
             "auth_file": str(_account_auth_file(self._account)),
             "has_refresh_token": self.is_authenticated,
+            "refresh_token_saved_at": self._refresh_token_saved_at,
         }
         if self._id_token:
             try:
@@ -277,3 +328,11 @@ class CostcoAuth:
             except jwt.DecodeError:
                 info["token_valid"] = False
         return info
+
+
+def _token_email(id_token: str) -> str | None:
+    try:
+        email = jwt.decode(id_token, options={"verify_signature": False}).get("email")
+    except jwt.DecodeError:
+        return None
+    return email.casefold() if isinstance(email, str) else None
